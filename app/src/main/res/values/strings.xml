@@ -1,6 +1,7 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
     <string name="app_name">Hania</string>
-    <string name="service_label">Hania – klawisze głośności</string>
-    <string name="service_description">Przytrzymaj jednocześnie głośniej i ciszej przez 2 sekundy, żeby zawołać Hanię. Usługa reaguje tylko na klawisze głośności i nie czyta ekranu.</string>
+    <string name="listen_name">Hania – mów</string>
+    <string name="service_label">Hania – sterowanie telefonem</string>
+    <string name="service_description">Pozwala Hani na polecenia głosowe: zablokuj ekran i wyłącz telefon. Usługa nie czyta ekranu ani nie przechwytuje klawiszy.</string>
 </resources>

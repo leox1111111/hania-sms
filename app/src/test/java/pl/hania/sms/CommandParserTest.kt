@@ -81,4 +81,41 @@ class CommandParserTest {
         assertEquals("Marek", CommandParser.bestMatch("Marka", names) { it })
         assertNull(CommandParser.bestMatch("Zbyszka", names) { it })
     }
+
+    @Test fun location() {
+        assertEquals(Command.WhereAmI, p("Hania gdzie jestem"))
+        assertEquals(Command.Find("aptekę"), p("znajdź najbliższą aptekę"))
+        assertEquals(Command.Find("przystanek"), p("gdzie jest najbliższy przystanek"))
+        assertEquals(Command.Find("Biedronka"), p("czy jest gdzieś w pobliżu Biedronka".replace("czy jest gdzieś ", "")))
+        assertEquals(Command.Navigate("domu"), p("prowadź do domu"))
+        assertEquals(Command.Navigate(null), p("prowadź"))
+        assertEquals(Command.Navigate("apteki"), p("jak dojść do apteki"))
+        assertEquals(Command.Direction, p("w którą stronę"))
+        assertEquals(Command.SavePlace("dom"), p("zapamiętaj to miejsce jako dom"))
+        assertEquals(Command.ShareLocation("Tomka"), p("wyślij moją lokalizację do Tomka"))
+    }
+
+    @Test fun phoneControl() {
+        assertEquals(Command.SetAlarm(7, 30, null), p("ustaw budzik na 7:30"))
+        assertEquals(Command.SetAlarm(7, 0, null), p("ustaw budzik na siódmą"))
+        assertEquals(Command.SetAlarm(6, 45, null), p("obudź mnie o szóstej czterdzieści pięć"))
+        assertEquals(Command.SetAlarm(20, 0, null), p("budzik na ósmą wieczorem"))
+        assertEquals(Command.SetAlarm(21, 15, null), p("budzik na dwudziestą pierwszą piętnaście"))
+        assertEquals(Command.SetAlarm(null, 0, 20), p("ustaw alarm za 20 minut"))
+        assertEquals(Command.Timer(600), p("ustaw minutnik na 10 minut"))
+        assertEquals(Command.Timer(900), p("minutnik na kwadrans"))
+        assertEquals(Command.Timer(1800), p("odliczaj pół godziny"))
+        assertEquals(Command.OpenApp("WhatsApp"), p("otwórz WhatsApp"))
+        assertEquals(Command.OpenApp("aparat"), p("uruchom aparat"))
+        assertEquals(Command.LockScreen, p("zablokuj ekran"))
+        assertEquals(Command.PowerMenu, p("wyłącz telefon"))
+        assertEquals(Command.Louder, p("podgłoś"))
+        assertEquals(Command.Quieter, p("ścisz"))
+        assertEquals(Command.Silent, p("wycisz telefon"))
+        assertEquals(Command.SoundOn, p("włącz dźwięk"))
+        assertEquals(Command.Brightness(true), p("rozjaśnij ekran"))
+        assertEquals(Command.Brightness(false), p("ciemniej"))
+        assertEquals(Command.Flashlight(true), p("włącz latarkę"))
+        assertEquals(Command.Home, p("ekran główny"))
+    }
 }

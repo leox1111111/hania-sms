@@ -142,13 +142,22 @@ class ListenActivity : Activity(), RecognitionListener {
     }
 
     private fun say(reply: Reply) {
+        val after = {
+            reply.action?.let { a -> try { a() } catch (_: Exception) { } }
+            val follow = reply.follow
+            when {
+                follow != null -> {
+                    show(MicIndicator.State.THINKING, "Sprawdzam…")
+                    follow { r -> if (!closing && !isFinishing) say(r) }
+                }
+                reply.next == Next.FINISH -> close()
+                else -> handler.postDelayed({ listen() }, 250)
+            }
+        }
+        if (reply.say.isBlank()) { after(); return }
         answer.text = reply.say
         show(MicIndicator.State.SPEAKING, "Mówię…")
-        speaker.speak(reply.say) {
-            reply.action?.let { a -> try { a() } catch (_: Exception) { } }
-            if (reply.next == Next.FINISH) close()
-            else handler.postDelayed({ listen() }, 250)
-        }
+        speaker.speak(reply.say) { after() }
     }
 
     private fun listen() {

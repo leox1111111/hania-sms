@@ -4,6 +4,12 @@ import android.Manifest
 import android.app.Activity
 import android.content.Context
 import android.content.Intent
+import android.content.pm.PackageManager
+import android.os.Handler
+import android.os.Looper
+import android.provider.AlarmClock
+import android.provider.Settings
+import org.json.JSONObject
 import android.hardware.camera2.CameraCharacteristics
 import android.hardware.camera2.CameraManager
 import android.media.AudioManager
@@ -18,7 +24,16 @@ import java.util.Locale
 
 enum class Next { LISTEN, FINISH }
 
-data class Reply(val say: String, val next: Next = Next.LISTEN, val action: (() -> Unit)? = null)
+/**
+ * say – co powiedzieć; action – co zrobić po powiedzeniu;
+ * follow – praca w tle (GPS, internet), której wynik zostanie powiedziany jako kolejna odpowiedź.
+ */
+data class Reply(
+    val say: String,
+    val next: Next = Next.LISTEN,
+    val action: (() -> Unit)? = null,
+    val follow: (((Reply) -> Unit) -> Unit)? = null
+)
 
 /** Logika rozmowy: zamienia polecenie na odpowiedź głosową i akcję. */
 class Assistant(private val act: Activity, private val speaker: Speaker) {
@@ -31,10 +46,18 @@ class Assistant(private val act: Activity, private val speaker: Speaker) {
     private var idx = -1
     private var lastSay = ""
     private var pending: Pending? = null
+    private val main = Handler(Looper.getMainLooper())
+    private val locator = Locator(act)
+
+    private enum class Mode { SMS, PLACES }
+    private var mode = Mode.SMS
+    private var places: List<Place> = emptyList()
+    private var placeIdx = -1
+    private var placeLabel = ""
 
     private sealed class Pending {
         data class NeedText(val name: String, val number: String) : Pending()
-        data class Confirm(val name: String, val number: String, val text: String) : Pending()
+        data class Confirm(val name: String, val number: String, val text: String, val spoken: String = text) : Pending()
     }
 
     fun handle(candidates: List<String>): Reply {
@@ -62,7 +85,7 @@ class Assistant(private val act: Activity, private val speaker: Speaker) {
         is Pending.Confirm -> when (cmd) {
             Command.Yes -> { pending = null; send(p.number, p.name, p.text) }
             Command.No, Command.Stop -> { pending = null; Reply("Dobrze, nie wysłałam.") }
-            Command.Repeat -> Reply(confirmText(p.name, p.text))
+            Command.Repeat -> Reply(confirmText(p.name, p.spoken))
             else -> Reply("Powiedz tak, żeby wysłać, albo nie, żeby anulować.")
         }
     }
@@ -97,8 +120,8 @@ class Assistant(private val act: Activity, private val speaker: Speaker) {
         Command.ReadNew -> readNew()
         Command.CountNew -> countNew()
         Command.ReadToday -> readToday()
-        Command.Next -> move(+1)
-        Command.Previous -> move(-1)
+        Command.Next -> if (mode == Mode.PLACES) movePlace(+1) else move(+1)
+        Command.Previous -> if (mode == Mode.PLACES) movePlace(-1) else move(-1)
         Command.WhoWrote -> whoWrote()
         Command.ReadCode -> readCode()
 
@@ -107,6 +130,25 @@ class Assistant(private val act: Activity, private val speaker: Speaker) {
         is Command.Call -> call(cmd.who)
         is Command.Reply -> reply(cmd.text)
         is Command.SendSms -> sendSms(cmd.rest)
+
+        Command.WhereAmI -> whereAmI()
+        is Command.Find -> find(cmd.what)
+        is Command.Navigate -> navigate(cmd.where)
+        Command.Direction -> direction()
+        is Command.SavePlace -> savePlace(cmd.name)
+        is Command.ShareLocation -> shareLocation(cmd.rest)
+
+        is Command.SetAlarm -> setAlarm(cmd)
+        is Command.Timer -> timer(cmd.seconds)
+        is Command.OpenApp -> openApp(cmd.name)
+        Command.LockScreen -> globalAction(ControlService.LOCK, "Blokuję ekran.")
+        Command.PowerMenu -> globalAction(ControlService.POWER, "Otwieram menu wyłączania. Wyłącz jest na górze ekranu.")
+        Command.Home -> Reply("Ekran główny.", Next.FINISH) {
+            act.startActivity(Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_HOME).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
+        }
+        Command.Silent -> ringer(AudioManager.RINGER_MODE_VIBRATE, "Wyciszyłam telefon. Będzie tylko wibrował.")
+        Command.SoundOn -> ringer(AudioManager.RINGER_MODE_NORMAL, "Włączyłam dźwięk dzwonka.")
+        is Command.Brightness -> brightness(cmd.max)
     }
 
     // ---------------- SMS ----------------
@@ -189,6 +231,7 @@ class Assistant(private val act: Activity, private val speaker: Speaker) {
     }
 
     private fun readCurrent(hint: Boolean): String {
+        mode = Mode.SMS
         val s = list[idx]
         if (s.date > lastHeard) lastHeard = s.date
         val sb = StringBuilder()
@@ -297,6 +340,218 @@ class Assistant(private val act: Activity, private val speaker: Speaker) {
         }
     }
 
+    // ---------------- lokalizacja ----------------
+
+    /** Praca w tle; wynik wraca na wątek główny i zapisuje się jako "ostatnio powiedziane". */
+    private fun async(intro: String, work: () -> Reply): Reply = Reply(intro, follow = { done ->
+        Thread {
+            val r = try { work() } catch (e: Exception) { Reply("Coś poszło nie tak. Sprawdź internet i spróbuj jeszcze raz.") }
+            main.post { lastSay = r.say; done(r) }
+        }.start()
+    })
+
+    private fun locationProblem(): Reply? = when {
+        !locator.granted() -> Reply(NO_PERMISSION)
+        !locator.enabled() -> Reply("Lokalizacja jest wyłączona. Włącz ją w ustawieniach telefonu.")
+        else -> null
+    }
+
+    private fun here() = locator.current()
+
+    private fun whereAmI(): Reply {
+        locationProblem()?.let { return it }
+        return async("Sprawdzam, gdzie jesteś.") {
+            val loc = here() ?: return@async Reply(NO_FIX)
+            val addr = locator.address(loc.latitude, loc.longitude)
+            if (addr == null) Reply("Nie znalazłam adresu. Dokładność około ${loc.accuracy.toInt()} metrów.")
+            else Reply("Jesteś przy: $addr.")
+        }
+    }
+
+    private fun savedPlaces(): JSONObject = try { JSONObject(prefs.getString("places", "{}")!!) } catch (_: Exception) { JSONObject() }
+
+    private fun savedMatch(query: String): Place? {
+        val o = savedPlaces()
+        val names = o.keys().asSequence().toList()
+        val best = CommandParser.bestMatch(query, names) { it } ?: return null
+        val p = o.getJSONObject(best)
+        return Place(best, p.getDouble("lat"), p.getDouble("lon"), null)
+    }
+
+    /** Zapisane miejsce > kategoria (apteka, przystanek…) > nazwa (Biedronka) > adres. */
+    private fun resolve(query: String, lat: Double, lon: Double): Pair<String, List<Place>> {
+        savedMatch(query)?.let { return it.name to listOf(it) }
+        Places.category(query)?.let { (filters, label) ->
+            val r = Places.nearby(filters, lat, lon)
+            if (r.isNotEmpty()) return label to r
+        }
+        return "" to Places.byName(query, lat, lon)
+    }
+
+    private fun describe(p: Place, lat: Double, lon: Double, heading: Float?, label: String): String {
+        val (dist, bearing) = Places.distance(lat, lon, p.lat, p.lon)
+        val what = listOf(label, p.name).filter { it.isNotBlank() }.distinct().joinToString(" ").ifBlank { "Miejsce" }
+        val where = listOfNotNull(p.address?.takeIf { it.isNotBlank() && it != p.name }).joinToString()
+        val dir = heading?.let { Places.relative(bearing, it) + ", " } ?: ""
+        return "$what" + (if (where.isNotEmpty()) ", $where" else "") + ". " +
+            Places.spokenDistance(dist).replaceFirstChar { it.uppercase() } + ", " + dir + Places.cardinal(bearing) + "."
+    }
+
+    private fun find(what: String?): Reply {
+        if (what == null) return Reply("Czego szukać? Powiedz na przykład: znajdź najbliższą aptekę.")
+        locationProblem()?.let { return it }
+        return async("Szukam: $what.") {
+            val loc = here() ?: return@async Reply(NO_FIX)
+            val (label, found) = resolve(what, loc.latitude, loc.longitude)
+            if (found.isEmpty()) return@async Reply("Nie znalazłam w pobliżu: $what.")
+            val heading = Compass.azimuth(act)
+            main.post { places = found; placeIdx = 0; placeLabel = label; mode = Mode.PLACES }
+            val more = if (found.size > 1) " Powiedz: następny, żeby usłyszeć inne, albo prowadź, żeby tam iść." else " Powiedz: prowadź, żeby tam iść."
+            Reply("Najbliżej: " + describe(found[0], loc.latitude, loc.longitude, heading, label) + more)
+        }
+    }
+
+    private fun movePlace(step: Int): Reply {
+        val ni = placeIdx + step
+        if (ni !in places.indices) return Reply(if (step > 0) "To było ostatnie znalezione miejsce." else "To jest najbliższe miejsce.")
+        placeIdx = ni
+        val p = places[ni]
+        return async("") {
+            val loc = here() ?: return@async Reply(NO_FIX)
+            Reply(describe(p, loc.latitude, loc.longitude, Compass.azimuth(act), placeLabel))
+        }
+    }
+
+    private fun direction(): Reply {
+        val p = places.getOrNull(placeIdx) ?: return Reply("Najpierw powiedz, czego szukasz. Na przykład: znajdź przystanek.")
+        locationProblem()?.let { return it }
+        return async("Sprawdzam kierunek. Trzymaj telefon płasko przed sobą.") {
+            val loc = here() ?: return@async Reply(NO_FIX)
+            val (dist, bearing) = Places.distance(loc.latitude, loc.longitude, p.lat, p.lon)
+            if (dist < 25) return@async Reply("Jesteś na miejscu.")
+            val heading = Compass.azimuth(act)
+            val dir = heading?.let { Places.relative(bearing, it) } ?: Places.cardinal(bearing)
+            Reply("Jeszcze ${Places.spokenDistance(dist)}, $dir.")
+        }
+    }
+
+    private fun navigate(where: String?): Reply {
+        locationProblem()?.let { return it }
+        if (where == null) {
+            val p = places.getOrNull(placeIdx) ?: return Reply("Dokąd mam prowadzić? Powiedz na przykład: prowadź do apteki.")
+            return startNavigation(p, placeLabel)
+        }
+        return async("Szukam drogi do: $where.") {
+            val loc = here() ?: return@async Reply(NO_FIX)
+            val (label, found) = resolve(where, loc.latitude, loc.longitude)
+            val p = found.firstOrNull() ?: return@async Reply("Nie znalazłam: $where.")
+            main.post { places = found; placeIdx = 0; placeLabel = label; mode = Mode.PLACES }
+            startNavigation(p, label)
+        }
+    }
+
+    private fun startNavigation(p: Place, label: String): Reply {
+        val name = listOf(label, p.name).filter { it.isNotBlank() }.distinct().joinToString(" ").ifBlank { "celu" }
+        return Reply("Prowadzę: $name. Otwieram mapy, one powiedzą, gdzie skręcić.", Next.FINISH) {
+            val nav = Intent(Intent.ACTION_VIEW, Uri.parse("google.navigation:q=${p.lat},${p.lon}&mode=w"))
+                .setPackage("com.google.android.apps.maps").addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            try { act.startActivity(nav) } catch (_: Exception) {
+                act.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse("geo:${p.lat},${p.lon}?q=${p.lat},${p.lon}(${Uri.encode(name)})"))
+                    .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
+            }
+        }
+    }
+
+    private fun savePlace(name: String?): Reply {
+        locationProblem()?.let { return it }
+        val label = name ?: "zapisane miejsce"
+        return async("Zapamiętuję to miejsce.") {
+            val loc = here() ?: return@async Reply(NO_FIX)
+            val o = savedPlaces()
+            o.put(label, JSONObject().put("lat", loc.latitude).put("lon", loc.longitude))
+            prefs.edit().putString("places", o.toString()).apply()
+            Reply("Zapamiętałam to miejsce jako: $label. Potem powiedz: prowadź do $label.")
+        }
+    }
+
+    private fun shareLocation(rest: String?): Reply {
+        if (rest == null) return Reply("Komu wysłać? Powiedz na przykład: wyślij moją lokalizację do Tomka.")
+        if (!data.granted(Manifest.permission.SEND_SMS)) return Reply(NO_PERMISSION)
+        locationProblem()?.let { return it }
+        val c = CommandParser.bestMatch(rest, data.contacts()) { it.name } ?: return Reply("Nie znalazłam kontaktu $rest.")
+        return async("Sprawdzam, gdzie jesteś.") {
+            val loc = here() ?: return@async Reply(NO_FIX)
+            val addr = locator.address(loc.latitude, loc.longitude)
+            val link = "https://maps.google.com/?q=${loc.latitude},${loc.longitude}"
+            val text = "Jestem tutaj: " + (addr?.let { "$it. " } ?: "") + link
+            val spoken = "moje położenie" + (addr?.let { ", $it" } ?: "")
+            main.post { pending = Pending.Confirm(c.name, c.numbers.first(), text, spoken) }
+            Reply(confirmText(c.name, spoken))
+        }
+    }
+
+    // ---------------- sterowanie telefonem ----------------
+
+    private fun setAlarm(a: Command.SetAlarm): Reply {
+        val (h, m) = when {
+            a.inMinutes != null -> Calendar.getInstance().apply { add(Calendar.MINUTE, a.inMinutes) }
+                .let { it.get(Calendar.HOUR_OF_DAY) to it.get(Calendar.MINUTE) }
+            a.hour != null -> a.hour to a.minute
+            else -> return Reply("Na którą godzinę? Powiedz na przykład: ustaw budzik na siódmą.")
+        }
+        val time = String.format(Locale.ROOT, "%d:%02d", h, m)
+        return Reply("Ustawiłam budzik na $time.") {
+            act.startActivity(Intent(AlarmClock.ACTION_SET_ALARM)
+                .putExtra(AlarmClock.EXTRA_HOUR, h).putExtra(AlarmClock.EXTRA_MINUTES, m)
+                .putExtra(AlarmClock.EXTRA_MESSAGE, "Hania").putExtra(AlarmClock.EXTRA_SKIP_UI, true)
+                .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
+        }
+    }
+
+    private fun timer(seconds: Int?): Reply {
+        if (seconds == null || seconds <= 0) return Reply("Na ile? Powiedz na przykład: minutnik na 10 minut.")
+        val spoken = when {
+            seconds % 3600 == 0 -> "${seconds / 3600} ${plural(seconds / 3600, "godzinę", "godziny", "godzin")}"
+            seconds % 60 == 0 -> "${seconds / 60} ${plural(seconds / 60, "minutę", "minuty", "minut")}"
+            else -> "$seconds ${plural(seconds, "sekundę", "sekundy", "sekund")}"
+        }
+        return Reply("Minutnik na $spoken.") {
+            act.startActivity(Intent(AlarmClock.ACTION_SET_TIMER)
+                .putExtra(AlarmClock.EXTRA_LENGTH, seconds).putExtra(AlarmClock.EXTRA_MESSAGE, "Hania")
+                .putExtra(AlarmClock.EXTRA_SKIP_UI, true).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
+        }
+    }
+
+    private fun openApp(name: String?): Reply {
+        if (name == null) return Reply("Którą aplikację otworzyć?")
+        val pm = act.packageManager
+        val apps = pm.queryIntentActivities(Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_LAUNCHER), 0)
+            .map { it.loadLabel(pm).toString() to it.activityInfo.packageName }
+            .filter { it.second != act.packageName }
+        val best = CommandParser.bestMatch(name, apps) { it.first } ?: return Reply("Nie znalazłam aplikacji $name.")
+        val launch = pm.getLaunchIntentForPackage(best.second) ?: return Reply("Nie da się otworzyć ${best.first}.")
+        return Reply("Otwieram ${best.first}.", Next.FINISH) { act.startActivity(launch.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)) }
+    }
+
+    private fun globalAction(action: Int, say: String): Reply {
+        val svc = ControlService.instance
+            ?: return Reply("Do tego potrzebuję włączonego sterowania telefonem. Otwórz aplikację Hania i naciśnij: sterowanie telefonem.")
+        return Reply(say, Next.FINISH) { svc.run(action) }
+    }
+
+    private fun ringer(mode: Int, say: String): Reply = try {
+        (act.getSystemService(Context.AUDIO_SERVICE) as AudioManager).ringerMode = mode
+        Reply(say)
+    } catch (e: Exception) {
+        Reply("Nie mogę zmienić dźwięku, bo włączony jest tryb nie przeszkadzać.")
+    }
+
+    private fun brightness(max: Boolean): Reply {
+        if (!Settings.System.canWrite(act)) return Reply("Najpierw zezwól na zmianę jasności. Otwórz aplikację Hania i naciśnij: pełna jasność ekranu.")
+        ScreenBrightness.setAlwaysMax(act, max)
+        return Reply(if (max) "Ekran na pełnej jasności. Tak zostanie." else "Przyciemniłam ekran.")
+    }
+
     private fun send(number: String, name: String, text: String): Reply = try {
         @Suppress("DEPRECATION")
         val sm: SmsManager = if (android.os.Build.VERSION.SDK_INT >= 31) act.getSystemService(SmsManager::class.java) else SmsManager.getDefault()
@@ -363,14 +618,17 @@ class Assistant(private val act: Activity, private val speaker: Speaker) {
     }
 
     companion object {
+        const val NO_FIX = "Nie mogę ustalić, gdzie jesteś. Wyjdź bliżej okna albo na zewnątrz i spróbuj jeszcze raz."
         const val NO_PERMISSION = "Brakuje mi zgody na to. Otwórz aplikację Hania i naciśnij przycisk: zezwól na dostęp."
         val HELP = listOf(
             "Oto co umiem.",
             "Przeczytaj ostatni SMS. Przeczytaj SMS od Tomka. Przeczytaj nowe. Ile mam nowych wiadomości. Przeczytaj dzisiejsze.",
             "Następny, poprzedni, powtórz. Kto do mnie pisał. Przeczytaj kod.",
             "Odpowiedz, że będę o piątej. Napisz do Tomka, że dojechałam. Oddzwoń. Zadzwoń do Tomka. Kto dzwonił.",
+            "Gdzie jestem. Znajdź najbliższą aptekę, sklep albo przystanek. Prowadź do apteki. W którą stronę. Zapamiętaj to miejsce jako dom. Prowadź do domu. Wyślij moją lokalizację do Tomka.",
+            "Ustaw budzik na siódmą. Minutnik na 10 minut. Otwórz WhatsApp. Zablokuj ekran. Wyłącz telefon. Wycisz telefon. Włącz dźwięk. Rozjaśnij ekran.",
             "Która godzina. Jaki dziś dzień. Ile baterii. Włącz latarkę. Wyłącz latarkę.",
-            "Mów wolniej, mów szybciej, głośniej, ciszej, zmień głos.",
+            "Mów wolniej, mów szybciej, podgłoś, ścisz, zmień głos.",
             "Na koniec powiedz: koniec, albo dziękuję."
         ).joinToString(" ")
     }

@@ -32,6 +32,26 @@ sealed class Command {
     data class Reply(val text: String?) : Command()
     /** rest = wszystko po "do": kontakt + ewentualnie treść. */
     data class SendSms(val rest: String?) : Command()
+
+    // Lokalizacja
+    object WhereAmI : Command()
+    data class Find(val what: String?) : Command()
+    data class Navigate(val where: String?) : Command()
+    object Direction : Command()
+    data class SavePlace(val name: String?) : Command()
+    data class ShareLocation(val rest: String?) : Command()
+
+    // Sterowanie telefonem
+    /** Godzina budzika albo "za ile minut". */
+    data class SetAlarm(val hour: Int?, val minute: Int, val inMinutes: Int?) : Command()
+    data class Timer(val seconds: Int?) : Command()
+    data class OpenApp(val name: String?) : Command()
+    object LockScreen : Command()
+    object PowerMenu : Command()
+    object Home : Command()
+    object Silent : Command()
+    object SoundOn : Command()
+    data class Brightness(val max: Boolean) : Command()
 }
 
 data class Token(val n: String, val orig: String)
@@ -104,7 +124,10 @@ object CommandParser {
             val i = idx { it.startsWith("wysl") || it == "napisz" }
             if (i >= 0) {
                 val d = n.indexOf("do")
-                return Command.SendSms(if (d > i) origAfter(d) else null)
+                val rest = if (d > i) origAfter(d) else null
+                if (pre("lokalizac", "lokacj", "polozeni") || phrase("gdzie jestem", "gdzie jestes"))
+                    return Command.ShareLocation(rest)
+                return Command.SendSms(rest)
             }
         }
 
@@ -121,6 +144,33 @@ object CommandParser {
         if (has("pomoc", "pomocy", "pomoz") || phrase("co umiesz", "jakie komendy", "jakie polecenia", "co moge powiedziec", "co potrafisz"))
             return Command.Help
 
+        // Budzik i minutnik (przed "godzina", bo "budzik na godzinę 7")
+        if (pre("budzik", "alarm") || phrase("obudz mnie", "obudz")) {
+            val raw = t.joinToString(" ") { it.orig }
+            return parseAlarm(n, raw)
+        }
+        if (pre("minutnik", "stoper", "timer", "odlicz"))
+            return Command.Timer(parseDuration(n))
+
+        // Lokalizacja
+        if (phrase("gdzie jestem", "gdzie teraz jestem", "jaki to adres", "jaki jest adres", "jaki tu jest adres", "na jakiej ulicy", "jaka to ulica", "jaka ulica", "moja lokalizacja", "moje polozenie"))
+            return Command.WhereAmI
+        if (pre("zapamietaj", "zapisz") && pre("miejsc", "tu", "tutaj", "adres", "lokalizac")) {
+            val j = n.indexOf("jako")
+            val name = if (j >= 0) origAfter(j) else if (has("dom")) "dom" else null
+            return Command.SavePlace(name)
+        }
+        if (phrase("w ktora strone", "w jaka strone", "ktoredy", "jaki kierunek", "gdzie mam isc", "dokad mam isc") || has("kierunek"))
+            return Command.Direction
+        run {
+            val i = idx { it.startsWith("prowadz") || it.startsWith("zaprowadz") || it.startsWith("doprowadz") || it.startsWith("nawiguj") || it.startsWith("nawigacj") }
+            if (i >= 0) return Command.Navigate(placePhrase(t.drop(i + 1)))
+            if (phrase("jak dojsc", "jak dojde", "jak trafic", "jak sie dostac", "chce isc", "chce dojsc", "chce pojsc"))
+                return Command.Navigate(placePhrase(t))
+        }
+        if (pre("znajdz", "szukaj", "wyszukaj", "poszukaj", "najbliz") || phrase("gdzie jest", "gdzie sa", "gdzie znajde", "jak daleko", "w poblizu", "w okolicy", "niedaleko"))
+            return Command.Find(placePhrase(t))
+
         // Godzina, data, bateria
         if (phrase("ktora godzina", "ktora jest", "jaka godzina") || (has("godzina", "godzine") && n.size <= 3)) return Command.Time
         if (phrase("jaki dzis", "jaki dzisiaj", "jaki jest dzis", "jaki jest dzisiaj", "jaka data", "jaka jest data", "ktorego", "dzien tygodnia", "jaki mamy dzien", "jaki dzien") || has("data", "date"))
@@ -130,13 +180,26 @@ object CommandParser {
         // Latarka
         if (pre("latark", "swiatl")) return Command.Flashlight(on = !pre("wylacz", "zgas"))
 
+        // Jasność ekranu
+        if (pre("jasn", "rozjasn") || phrase("ekran na maksa", "jasny ekran")) return Command.Brightness(max = !pre("przyciemn"))
+        if (has("ciemniej") || pre("przyciemn", "sciemn")) return Command.Brightness(max = false)
+
+        // Dźwięk telefonu
+        if (phrase("wlacz dzwiek", "wylacz wyciszenie", "glosny tryb", "tryb normalny", "odcisz")) return Command.SoundOn
+        if (pre("wycisz") || phrase("tryb cichy", "wylacz dzwiek", "bez dzwieku")) return Command.Silent
+
         // Głos
         if (has("glos", "glosu", "glosem") && pre("zmien", "inny", "inna", "nastepny", "kolejny", "zmiana", "zmieniaj"))
             return Command.ChangeVoice
         if (has("wolniej")) return Command.Slower
         if (has("szybciej")) return Command.Faster
-        if (has("glosniej")) return Command.Louder
-        if (has("ciszej")) return Command.Quieter
+        if (has("glosniej") || pre("podglos", "poglosn")) return Command.Louder
+        if (has("ciszej") || pre("scisz", "przycisz")) return Command.Quieter
+
+        // Ekran i zasilanie
+        if (pre("zablokuj") || phrase("blokada ekranu", "zgas ekran", "wylacz ekran")) return Command.LockScreen
+        if (phrase("wylacz telefon", "wylacz komorke", "wylacz sie", "zrestartuj", "uruchom ponownie", "restart")) return Command.PowerMenu
+        if (phrase("ekran glowny", "pulpit", "wroc do poczatku", "strona glowna")) return Command.Home
 
         if (pre("powtorz") || phrase("jeszcze raz")) return Command.Repeat
 
@@ -148,6 +211,12 @@ object CommandParser {
         run {
             val i = idx { it.startsWith("zadzwon") || it == "polacz" || it == "dzwon" }
             if (i >= 0) return Command.Call(origAfter(i, setOf("do", "z", "ze")))
+        }
+
+        run {
+            val i = idx { it.startsWith("otworz") || it.startsWith("uruchom") || it == "odpal" || it == "wlacz" || it == "pokaz" }
+            if (i >= 0) return Command.OpenApp(t.drop(i + 1).filter { it.n !in setOf("aplikacje", "aplikacja", "aplikacji", "program", "mi") }
+                .joinToString(" ") { it.orig }.ifBlank { null })
         }
 
         if (pre("kod")) return Command.ReadCode
@@ -184,6 +253,110 @@ object CommandParser {
         }
 
         return Command.Unknown
+    }
+
+    // ---------- miejsca ----------
+
+    private val PLACE_FILLER = setOf(
+        "gdzie", "jest", "sa", "znajdz", "szukaj", "wyszukaj", "poszukaj", "mi", "mnie", "jak", "daleko", "do", "w", "we", "na",
+        "poblizu", "okolicy", "niedaleko", "tu", "tutaj", "jakas", "jakis", "jakies", "jakiegos", "jakiejs", "dojsc", "dojde", "trafic",
+        "sie", "dostac", "chce", "isc", "pojsc", "stad", "od", "znajde", "mnie", "tam", "prosze", "moge", "ktora", "ktory"
+    )
+
+    private fun placePhrase(tokens: List<Token>): String? =
+        tokens.filter { it.n !in PLACE_FILLER && !it.n.startsWith("najbliz") && !it.n.startsWith("prowadz") && !it.n.startsWith("zaprowadz") && !it.n.startsWith("nawig") }
+            .joinToString(" ") { it.orig }.ifBlank { null }
+
+    // ---------- liczby i czas ----------
+
+    private val UNITS = mapOf(
+        "zero" to 0, "jeden" to 1, "jedna" to 1, "jedno" to 1, "dwa" to 2, "dwie" to 2, "trzy" to 3, "cztery" to 4, "piec" to 5,
+        "szesc" to 6, "siedem" to 7, "osiem" to 8, "dziewiec" to 9, "dziesiec" to 10, "jedenascie" to 11, "dwanascie" to 12,
+        "trzynascie" to 13, "czternascie" to 14, "pietnascie" to 15, "szesnascie" to 16, "siedemnascie" to 17,
+        "osiemnascie" to 18, "dziewietnascie" to 19
+    )
+    private val TENS = mapOf("dwadziescia" to 20, "trzydziesci" to 30, "czterdziesci" to 40, "piecdziesiat" to 50)
+    private val HOURS_BASE = mapOf(
+        "pierwsza" to 1, "druga" to 2, "trzecia" to 3, "czwarta" to 4, "piata" to 5, "szosta" to 6, "siodma" to 7,
+        "osma" to 8, "dziewiata" to 9, "dziesiata" to 10, "jedenasta" to 11, "dwunasta" to 12, "trzynasta" to 13,
+        "czternasta" to 14, "pietnasta" to 15, "szesnasta" to 16, "siedemnasta" to 17, "osiemnasta" to 18,
+        "dziewietnasta" to 19, "dwudziesta" to 20, "polnoc" to 0, "poludnie" to 12
+    )
+    /** Też formy "o szóstej", "o drugiej". */
+    private val HOURS: Map<String, Int> = HOURS_BASE + HOURS_BASE.filterKeys { it.endsWith("a") && it != "druga" }
+        .mapKeys { it.key.dropLast(1) + "ej" } + mapOf("drugiej" to 2, "polnocy" to 0, "poludniu" to 12)
+
+    /** Liczba na pozycji i (cyfry albo słowa). Zwraca (wartość, ile tokenów zużyto). */
+    private fun numberAt(n: List<String>, i: Int): Pair<Int, Int>? {
+        if (i !in n.indices) return null
+        n[i].toIntOrNull()?.let { return it to 1 }
+        TENS[n[i]]?.let { tens ->
+            val u = n.getOrNull(i + 1)?.let { UNITS[it] }
+            return if (u != null && u in 1..9) (tens + u) to 2 else tens to 1
+        }
+        UNITS[n[i]]?.let { return it to 1 }
+        return null
+    }
+
+    private fun hourAt(n: List<String>, i: Int): Pair<Int, Int>? {
+        if (i !in n.indices) return null
+        HOURS[n[i]]?.let { h ->
+            if (h == 20) {
+                val u = n.getOrNull(i + 1)?.let { HOURS[it] }
+                if (u != null && u in 1..3) return (20 + u) to 2
+            }
+            return h to 1
+        }
+        return numberAt(n, i)?.takeIf { it.first in 0..23 }
+    }
+
+    fun parseAlarm(n: List<String>, raw: String): Command {
+        // "za 20 minut", "za godzinę", "za pół godziny"
+        val za = n.indexOf("za")
+        if (za >= 0) {
+            parseDuration(n.drop(za + 1))?.let { return Command.SetAlarm(null, 0, it / 60) }
+        }
+        var hour: Int? = null
+        var minute = 0
+        Regex("(\\d{1,2})[:.](\\d{2})").find(raw)?.let {
+            hour = it.groupValues[1].toInt(); minute = it.groupValues[2].toInt()
+        }
+        if (hour == null) {
+            val start = n.indexOfFirst { it == "na" || it == "o" || it == "godzine" || it == "godzina" }
+            val from = if (start >= 0) start + 1 else 0
+            for (i in from until n.size) {
+                val h = hourAt(n, i) ?: continue
+                hour = h.first
+                numberAt(n, i + h.second)?.let { m -> if (m.first in 0..59) minute = m.first }
+                break
+            }
+        }
+        val h = hour ?: return Command.SetAlarm(null, 0, null)
+        var hh = h
+        if (hh < 12 && (n.contains("wieczorem") || n.contains("wieczor") || (n.contains("po") && n.contains("poludniu")))) hh += 12
+        if (hh == 12 && n.contains("w") && n.contains("nocy")) hh = 0
+        return Command.SetAlarm(hh.coerceIn(0, 23), minute.coerceIn(0, 59), null)
+    }
+
+    /** "10 minut", "pół godziny", "kwadrans", "półtorej godziny", "30 sekund" -> sekundy. */
+    fun parseDuration(n: List<String>): Int? {
+        if (n.any { it.startsWith("kwadrans") }) return 15 * 60
+        if (n.contains("poltorej")) return 90 * 60
+        if (n.contains("pol") && n.any { it.startsWith("godzin") }) return 30 * 60
+        if (n.contains("pol") && n.any { it.startsWith("minut") }) return 30
+        for (i in n.indices) {
+            val num = numberAt(n, i) ?: continue
+            val unit = n.getOrNull(i + num.second) ?: continue
+            return when {
+                unit.startsWith("sekund") -> num.first
+                unit.startsWith("minut") -> num.first * 60
+                unit.startsWith("godzin") -> num.first * 3600
+                else -> continue
+            }
+        }
+        if (n.any { it == "godzine" || it == "godzina" }) return 3600
+        if (n.any { it == "minute" || it == "minuta" }) return 60
+        return null
     }
 
     // ---------- dopasowanie imion z odmianą (Tomka -> Tomek, mamy -> Mama) ----------
