@@ -10,6 +10,8 @@ import android.os.Build
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
+import android.os.VibrationEffect
+import android.os.Vibrator
 import android.speech.RecognitionListener
 import android.speech.RecognizerIntent
 import android.speech.SpeechRecognizer
@@ -33,6 +35,8 @@ class ListenActivity : Activity(), RecognitionListener {
     private lateinit var status: TextView
     private lateinit var heard: TextView
     private lateinit var answer: TextView
+    private lateinit var root: LinearLayout
+    private lateinit var mic: MicIndicator
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -79,7 +83,7 @@ class ListenActivity : Activity(), RecognitionListener {
     }
 
     private fun buildUi() {
-        val root = LinearLayout(this).apply {
+        root = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             gravity = Gravity.CENTER
             setBackgroundColor(Color.BLACK)
@@ -93,9 +97,31 @@ class ListenActivity : Activity(), RecognitionListener {
         heard = tv(26f, Color.WHITE)
         answer = tv(30f, Color.rgb(140, 220, 255))
         val tip = tv(18f, Color.GRAY).apply { text = "Dotknij ekranu, żeby mówić od nowa" }
+        mic = MicIndicator(this)
+        root.addView(mic, LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, (280 * resources.displayMetrics.density).toInt()))
         root.addView(status); root.addView(heard); root.addView(answer); root.addView(tip)
         root.setOnClickListener { if (ready) interruptAndListen() }
         setContentView(root)
+    }
+
+    /** Widoczny stan: tło i koło. Zielone = słucham, niebieskie = mówię, szare = myślę. */
+    private fun show(state: MicIndicator.State, text: String) {
+        mic.state = state
+        status.text = text
+        root.setBackgroundColor(
+            when (state) {
+                MicIndicator.State.LISTENING -> Color.rgb(0, 60, 25)
+                MicIndicator.State.SPEAKING -> Color.rgb(0, 25, 70)
+                else -> Color.BLACK
+            }
+        )
+    }
+
+    private fun buzz() {
+        try {
+            val v = getSystemService(Context.VIBRATOR_SERVICE) as Vibrator
+            v.vibrate(VibrationEffect.createOneShot(80, VibrationEffect.DEFAULT_AMPLITUDE))
+        } catch (_: Exception) { }
     }
 
     /** Słabo widząca osoba może mieć ściszone media – podnieś do ~60%, jeśli są bardzo ciche. */
@@ -117,7 +143,7 @@ class ListenActivity : Activity(), RecognitionListener {
 
     private fun say(reply: Reply) {
         answer.text = reply.say
-        status.text = "Mówię…"
+        show(MicIndicator.State.SPEAKING, "Mówię…")
         speaker.speak(reply.say) {
             reply.action?.let { a -> try { a() } catch (_: Exception) { } }
             if (reply.next == Next.FINISH) close()
@@ -139,7 +165,7 @@ class ListenActivity : Activity(), RecognitionListener {
             putExtra(RecognizerIntent.EXTRA_CALLING_PACKAGE, packageName)
             putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_COMPLETE_SILENCE_LENGTH_MILLIS, 1500L)
         }
-        status.text = "Słucham…"
+        show(MicIndicator.State.THINKING, "Chwileczkę…")
         listening = true
         r.startListening(intent)
     }
@@ -158,7 +184,7 @@ class ListenActivity : Activity(), RecognitionListener {
         if (list.isEmpty()) { onError(SpeechRecognizer.ERROR_NO_MATCH); return }
         failures = 0
         heard.text = "„${list[0]}”"
-        status.text = "Myślę…"
+        show(MicIndicator.State.THINKING, "Myślę…")
         say(assistant.handle(list))
     }
 
@@ -183,11 +209,14 @@ class ListenActivity : Activity(), RecognitionListener {
         }
     }
 
-    override fun onReadyForSpeech(params: Bundle?) { status.text = "Słucham…" }
+    override fun onReadyForSpeech(params: Bundle?) {
+        show(MicIndicator.State.LISTENING, "SŁUCHAM – mów teraz")
+        buzz()
+    }
     override fun onBeginningOfSpeech() {}
-    override fun onRmsChanged(rmsdB: Float) {}
+    override fun onRmsChanged(rmsdB: Float) { if (listening) mic.setRms(rmsdB) }
     override fun onBufferReceived(buffer: ByteArray?) {}
-    override fun onEndOfSpeech() { status.text = "Myślę…" }
+    override fun onEndOfSpeech() { show(MicIndicator.State.THINKING, "Myślę…") }
     override fun onPartialResults(partialResults: Bundle?) {}
     override fun onEvent(eventType: Int, params: Bundle?) {}
 
