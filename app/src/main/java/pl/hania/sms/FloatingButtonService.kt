@@ -90,7 +90,7 @@ class FloatingButtonService : Service() {
 
     @SuppressLint("ClickableViewAccessibility")
     private fun addButton() {
-        val size = (84 * resources.displayMetrics.density).toInt()
+        val size = (58 * resources.displayMetrics.density).toInt()
         val prefs = getSharedPreferences("hania", MODE_PRIVATE)
         val lp = WindowManager.LayoutParams(
             size, size,
@@ -148,9 +148,9 @@ class FloatingButtonService : Service() {
     /** Żółte koło z czarną obwódką i mikrofonem – dobrze widoczne przy słabym wzroku. */
     private class FloatButtonView(ctx: Context) : View(ctx) {
         private val fill = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = Color.rgb(255, 214, 0) }
-        private val edge = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = Color.BLACK; style = Paint.Style.STROKE; strokeWidth = 8f }
+        private val edge = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = Color.BLACK; style = Paint.Style.STROKE; strokeWidth = 5f }
         private val mic = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = Color.BLACK }
-        private val line = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = Color.BLACK; style = Paint.Style.STROKE; strokeWidth = 7f; strokeCap = Paint.Cap.ROUND }
+        private val line = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = Color.BLACK; style = Paint.Style.STROKE; strokeWidth = 5f; strokeCap = Paint.Cap.ROUND }
 
         override fun onDraw(c: Canvas) {
             val cx = width / 2f; val cy = height / 2f; val r = minOf(width, height) / 2f - 6f
